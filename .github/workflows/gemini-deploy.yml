@@ -1,80 +1,80 @@
-name: Everything Gemini Setup
-
+name: Prepare Gemini deployment
 on:
   workflow_dispatch:
-
 permissions:
-  contents: read
-
+  contents: write
 jobs:
-  collect:
+  prepare:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-
-      - name: Collect source
+      - name: Create deployment files
         shell: bash
         run: |
-          python3 - <<'PY'
-          import subprocess
-          import pathlib
-          import zipfile
-          import re
-
-          files = subprocess.check_output(
-              ['git', 'ls-files', '-z']
-          ).decode().split('\0')
-
-          with zipfile.ZipFile(
-              'gemini-source.zip', 'w',
-              zipfile.ZIP_DEFLATED
-          ) as z:
-              for name in files:
-                  if not name:
-                      continue
-                  p = pathlib.Path(name)
-                  if not p.is_file():
-                      continue
-                  if any(x in p.parts for x in [
-                      'node_modules', 'tmp', 'dist',
-                      'tests', 'test', 'vendor'
-                  ]):
-                      continue
-                  if p.stat().st_size > 500000:
-                      continue
-
-                  config = (
-                      p.name in [
-                          'package.json',
-                          'index.html',
-                          'README.md'
-                      ]
-                      or p.name.startswith('vite.config')
-                  )
-
-                  if config:
-                      z.write(p, name)
-                      continue
-
-                  if p.suffix not in [
-                      '.js', '.ts', '.jsx', '.tsx',
-                      '.mjs', '.html'
-                  ]:
-                      continue
-
-                  content = p.read_text(
-                      errors='ignore'
-                  )
-
-                  if re.search(
-                      r'puter|txt2img|img2txt|'
-                      r'txt2speech|speech2txt|txt2vid',
-                      content, re.I
-                  ):
-                      z.write(p, name)
-          PY
-
-      - uses: actions/upload-artifact@v4
-        with:
-          name: gemini-source
-          path: gemini-source.zip
+          mkdir -p cloud
+          cat > wrangler.jsonc <<'JSON'
+          {"name":"everything-ai-test","main":"cloud/worker.mjs","compatibility_date":"2025-06-01","assets":{"directory":"./site","binding":"ASSETS","run_worker_first":true}}
+          JSON
+          cat > cloud/worker.mjs <<'JS'
+          export default {async fetch(req, env) {
+            const url = new URL(req.url);
+            if (!env.SITE_PASSWORD) return new Response('Set SITE_PASSWORD first', {status:503});
+            const expected = 'Basic '+btoa('owner:'+env.SITE_PASSWORD);
+            if (req.headers.get('Authorization') !== expected) return new Response('Login required',{status:401,headers:{'WWW-Authenticate':'Basic realm="Everything", charset="UTF-8"','Cache-Control':'no-store'}});
+            if(url.pathname !== '/api/gemini') return env.ASSETS.fetch(req);
+            if(req.method !== 'POST' || req.headers.get('Origin') !== url.origin) return new Response('Forbidden',{status:403});
+            if(!env.GEMINI_API_KEY) return new Response('Missing Gemini key',{status:503});
+            const raw=await req.text();
+            if(raw.length>1000000) return new Response('Too large',{status:413});
+            let body; try {body=JSON.parse(raw)} catch {return new Response('Invalid JSON',{status:400})}
+            const payload={model:env.GEMINI_MODEL||'gemini-2.5-flash',messages:body.messages,stream:false};
+            if(body.tools) payload.tools=body.tools;
+            if(body.max_tokens) payload.max_tokens=body.max_tokens;
+            const r=await fetch('https://generativelanguage.googleapis.com/v1beta/openai/chat/completions',{method:'POST',headers:{Authorization:'Bearer '+env.GEMINI_API_KEY,'Content-Type':'application/json'},body:JSON.stringify(payload)});
+            return new Response(r.body,{status:r.status,headers:{'Content-Type':'application/json','Cache-Control':'no-store'}});
+          }};
+          JS
+          cat > cloud/adapter.js <<'JS'
+          (()=>{
+            const unsupported=async()=>{throw new Error('This AI feature is not supported by the Gemini adapter yet.');};
+            const chat=async(prompt,...args)=>{
+              const opts=Object.assign({},...args.filter(x=>x&&typeof x==='object'&&!Array.isArray(x)&&!(x instanceof Blob)));
+              if(args.some(x=>typeof x==='string'||x instanceof Blob)) throw new Error('Attachments are not supported yet');
+              const messages=typeof prompt==='string'?[{role:'user',content:prompt}]:prompt;
+              if(!Array.isArray(messages)) throw new Error('Unsupported prompt');
+              const r=await fetch('/api/gemini',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({messages,tools:opts.tools,max_tokens:opts.max_tokens}),signal:opts.signal});
+              const data=await r.json(); if(!r.ok) throw new Error(data.error?.message||'Gemini request failed');
+              const choice=data.choices?.[0]; if(!choice) throw new Error('Empty Gemini response');
+              const message=choice.message;
+              if(opts.stream) return (async function*(){if(message.content) yield {type:'text',text:message.content}; for(const t of message.tool_calls||[]) yield {type:'tool_use',id:t.id,name:t.function.name,input:JSON.parse(t.function.arguments)};})();
+              return {message,finish_reason:choice.finish_reason,usage:data.usage,toString(){return message.content||'';}};
+            };
+            function patch(){const ai=window.puter?.ai;if(!ai)return;try{ai.chat=chat;for(const k of ['txt2img','img2txt','txt2speech','speech2txt','txt2vid'])ai[k]=unsupported;}catch(e){console.error('Gemini adapter failed',e);}}
+            document.addEventListener('load',patch,true);window.addEventListener('puter-loaded',patch);patch();setInterval(patch,100);
+          })();
+          JS
+          cat > cloud/build.mjs <<'JS'
+          import fs from 'node:fs';
+          import path from 'node:path';
+          import {spawnSync} from 'node:child_process';
+          const run=(cmd,args,cwd)=>{const r=spawnSync(cmd,args,{cwd,stdio:'inherit'});if(r.status!==0)throw Error(cmd+' failed: '+cwd);};
+          fs.rmSync('site',{recursive:true,force:true});fs.mkdirSync('site');
+          fs.copyFileSync('cloud/adapter.js','site/gemini-adapter.js');
+          const apps=[];const failures=[];
+          for(const name of fs.readdirSync('src')){
+            const dir=path.resolve('src',name);if(!fs.existsSync(path.join(dir,'package.json'))||!fs.existsSync(path.join(dir,'index.html')))continue;
+            try{
+              const pkg=JSON.parse(fs.readFileSync(path.join(dir,'package.json')));if(!pkg.scripts?.build)throw Error('No build script');
+              run('npm',[fs.existsSync(path.join(dir,'package-lock.json'))?'ci':'install','--no-audit','--no-fund'],dir);
+              run('npx',['--no-install','vite','build','--base',`/${name}/`,'--outDir',path.resolve('site',name)],dir);
+              const html=path.resolve('site',name,'index.html');fs.writeFileSync(html,fs.readFileSync(html,'utf8').replace(/<head[^>]*>/i,m=>m+'<script src="/gemini-adapter.js"></script>'));apps.push(name);
+            }catch(e){failures.push(name);console.error(e);}
+          }
+          fs.writeFileSync('site/index.html','<!doctype html><meta charset="utf-8"><title>Everything Gemini</title><h1>Everything Gemini (experimental)</h1>'+apps.map(n=>`<p><a href="/${n}/">${n}</a></p>`).join('')+'<p>Failed: '+failures.join(', ')+'</p>');
+          if(!apps.length||failures.length)throw Error('Build failures: '+failures.join(', '));
+          JS
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add cloud wrangler.jsonc
+          git diff --cached --quiet || git commit -m 'Add experimental Gemini deployment'
+          git push
