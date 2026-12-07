@@ -1,0 +1,31 @@
+name: Everything Gemini Setup
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  inspect:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Download source
+        uses: actions/checkout@v4
+
+      - name: Inspect AI and build structure
+        run: |
+          {
+            echo "## AI calls"
+            git grep -nI -E 'puter\.ai|api\.openai|generateContent|chat\.completions' -- ':!*.lock' ':!package-lock.json' || true
+
+            echo "## Build files"
+            git ls-files | grep -E 'package\.json$|vite\.config|wrangler|Dockerfile' || true
+          } > inspection.txt
+
+      - name: Upload report
+        uses: actions/upload-artifact@v4
+        with:
+          name: inspection
+          path: inspection.txt
