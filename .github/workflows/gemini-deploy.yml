@@ -7,25 +7,74 @@ permissions:
   contents: read
 
 jobs:
-  inspect:
+  collect:
     runs-on: ubuntu-latest
-
     steps:
-      - name: Download source
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
 
-      - name: Inspect AI and build structure
+      - name: Collect source
+        shell: bash
         run: |
-          {
-            echo "## AI calls"
-            git grep -nI -E 'puter\.ai|api\.openai|generateContent|chat\.completions' -- ':!*.lock' ':!package-lock.json' || true
+          python3 - <<'PY'
+          import subprocess
+          import pathlib
+          import zipfile
+          import re
 
-            echo "## Build files"
-            git ls-files | grep -E 'package\.json$|vite\.config|wrangler|Dockerfile' || true
-          } > inspection.txt
+          files = subprocess.check_output(
+              ['git', 'ls-files', '-z']
+          ).decode().split('\0')
 
-      - name: Upload report
-        uses: actions/upload-artifact@v4
+          with zipfile.ZipFile(
+              'gemini-source.zip', 'w',
+              zipfile.ZIP_DEFLATED
+          ) as z:
+              for name in files:
+                  if not name:
+                      continue
+                  p = pathlib.Path(name)
+                  if not p.is_file():
+                      continue
+                  if any(x in p.parts for x in [
+                      'node_modules', 'tmp', 'dist',
+                      'tests', 'test', 'vendor'
+                  ]):
+                      continue
+                  if p.stat().st_size > 500000:
+                      continue
+
+                  config = (
+                      p.name in [
+                          'package.json',
+                          'index.html',
+                          'README.md'
+                      ]
+                      or p.name.startswith('vite.config')
+                  )
+
+                  if config:
+                      z.write(p, name)
+                      continue
+
+                  if p.suffix not in [
+                      '.js', '.ts', '.jsx', '.tsx',
+                      '.mjs', '.html'
+                  ]:
+                      continue
+
+                  content = p.read_text(
+                      errors='ignore'
+                  )
+
+                  if re.search(
+                      r'puter|txt2img|img2txt|'
+                      r'txt2speech|speech2txt|txt2vid',
+                      content, re.I
+                  ):
+                      z.write(p, name)
+          PY
+
+      - uses: actions/upload-artifact@v4
         with:
-          name: inspection
-          path: inspection.txt
+          name: gemini-source
+          path: gemini-source.zip
